@@ -50,6 +50,7 @@ wordcraft-validate = { path = "crates/validate" }
 craft-codepage = { git = "https://github.com/storytold/craft-libs", rev = "476e89cae7da3095924a405860d376087ea8b6b2", version = "=0.1.0" }
 craft = { git = "https://github.com/storytold/craft-libs", rev = "476e89cae7da3095924a405860d376087ea8b6b2", version = "=0.1.0", default-features = false }
 craft-ui-test-kit = { git = "https://github.com/storytold/craft-libs", rev = "476e89cae7da3095924a405860d376087ea8b6b2", version = "=0.1.0" }
+craft-testkit = { git = "https://github.com/storytold/craft-libs", rev = "476e89cae7da3095924a405860d376087ea8b6b2", version = "=0.1.0" }
 craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "476e89cae7da3095924a405860d376087ea8b6b2", version = "=0.1.0" }
 craft-metafile = { git = "https://github.com/storytold/craft-libs", rev = "476e89cae7da3095924a405860d376087ea8b6b2", version = "=0.1.0" }
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "476e89cae7da3095924a405860d376087ea8b6b2" }
