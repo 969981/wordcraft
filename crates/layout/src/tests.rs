@@ -1014,6 +1014,7 @@ fn word_cluster(kind: para::ClKind, adv: f32, break_after: bool) -> para::Cluste
         break_after,
         obj_h: 0.0,
         obj_d: 0.0,
+        run_h: 0.0,
         dot: false,
         kern: 0.0,
         metric_notice: 0,

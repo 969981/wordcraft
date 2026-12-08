@@ -666,6 +666,7 @@ impl<'a> Builder<'a> {
                     break_after: false,
                     obj_h: 0.0,
                     obj_d: 0.0,
+                    run_h: 0.0,
                     dot: s == "." || s == ",",
                     kern,
                 });
@@ -746,6 +747,7 @@ impl<'a> Builder<'a> {
                 break_after: false,
                 obj_h: 0.0,
                 obj_d: 0.0,
+                run_h: 0.0,
                 dot: false,
                 kern: 0.0,
                 metric_notice: 0,
@@ -786,14 +788,19 @@ impl<'a> Builder<'a> {
             let (a, d) = s.line_extent();
             (a, d, s.shift)
         });
-        let (mut max_a, mut max_d) = (first_a, first_d);
+        let (mut max_a, mut max_d, mut max_h) = (first_a, first_d, first_a + first_d);
         for c in &added {
             let (a, d) = self.styles.get(c.style as usize).map_or((0.0, 0.0), StyleRun::line_extent);
-            max_a = max_a.max(a).max(c.obj_h + shift);
-            max_d = max_d.max(d).max(c.obj_d);
+            let ca = a.max(c.obj_h + shift);
+            let cd = d.max(c.obj_d);
+            let ch = if c.run_h > 0.0 { c.run_h } else { ca + cd };
+            max_a = max_a.max(ca);
+            max_d = max_d.max(cd);
+            max_h = max_h.max(ch);
         }
         let obj_h = if max_a > first_a { (max_a - shift).max(0.0) } else { 0.0 };
         let obj_d = if max_d > first_d { max_d } else { 0.0 };
+        let run_h = if obj_h > 0.0 || obj_d > 0.0 { max_h } else { 0.0 };
         self.shown.push((self.clusters.len(), text.to_string(), ranges));
         let metric_notice = self.merge_metric_notices(added.iter().map(|cluster| cluster.metric_notice));
         let substituted_mask = added.iter().fold(0u64, |acc, cluster| acc | cluster.substituted_mask);
@@ -810,6 +817,7 @@ impl<'a> Builder<'a> {
             break_after: false,
             obj_h,
             obj_d,
+            run_h,
             dot: false,
             kern: 0.0,
         });
@@ -877,6 +885,7 @@ impl<'a> Builder<'a> {
             break_after: false,
             obj_h: 0.0,
             obj_d: 0.0,
+            run_h: 0.0,
             dot: false,
             kern: 0.0,
         });
@@ -1150,6 +1159,7 @@ impl Builder<'_> {
         }
         c.adv = w;
         c.obj_h = raise + ascent;
+        c.run_h = 0.0;
         Some(RubyLayout { cluster: ci, glyphs, text: ruby.to_string(), ranges, raise })
     }
 }
