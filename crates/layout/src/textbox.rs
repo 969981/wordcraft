@@ -11,7 +11,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use wordcraft_doc::para::{Float, InlineObject, Wrap};
+use wordcraft_doc::para::{InlineObject, Wrap};
 use wordcraft_doc::props::{TextDirection, TextVert, VAlign};
 use wordcraft_doc::{Block, Blocks, Path, StoryRef, TextBody};
 use wordcraft_geom::Rect;
@@ -130,7 +130,7 @@ pub(crate) fn box_items(ctx: &mut Ctx, id: u32, rect: Rect, depth: usize) -> Vec
 /// The height of a `w` wide text box `id` that resizes to fit its text (`a:spAutoFit`): its text's
 /// depth plus its top and bottom margins, as Word fits it when laying the document out. `None`
 /// for a box that keeps its own height: one that doesn't resize, with turned text, or linked.
-pub(crate) fn fitted_height(ctx: &mut Ctx, id: u32, w: f32) -> Option<f32> {
+pub(crate) fn fitted_height(ctx: &mut Ctx, id: u32, w: f32, shape: &InlineObject) -> Option<f32> {
     let body = ctx.doc.parts.get(&id).map(|p| p.body)?;
     if !body.auto_fit || body.vert.turn() != TextDirection::Horizontal || body.next.is_some() {
         return None;
@@ -140,14 +140,29 @@ pub(crate) fn fitted_height(ctx: &mut Ctx, id: u32, w: f32) -> Option<f32> {
         return None;
     }
     let blocks = ctx.doc.parts.get(&id).map(|p| p.blocks.clone()).unwrap_or_default();
-    let (len, _) = frame(&body, w, 0.0);
-    // Measuring doesn't count the box's list numbers and equations: `box_items` lays it out again.
     let snap = (ctx.counters.clone(), ctx.eq_count);
-    let items = lay(ctx, id, &blocks, len, body.vert, 0);
-    (ctx.counters, ctx.eq_count) = snap;
-    ctx.boxes.leave();
     let [_, t, _, b] = body.insets_pt();
-    let h = extent(&items) + t + b;
+    let mut measure = |width| {
+        let (len, _) = frame(&body, width, 0.0);
+        let items = lay(ctx, id, &blocks, len, body.vert, 0);
+        (ctx.counters, ctx.eq_count) = snap.clone();
+        extent(&items) + t + b
+    };
+    let mut h = measure(w);
+    let max_inset = shape.shape_text_rect(Rect::new(0.0, 0.0, w, w)).y;
+    if max_inset > 0.0 && w > 0.0 {
+        // The snip takes k * min(width, height) from both text dimensions.
+        let k = max_inset / w;
+        h += (h * k / (1.0 - k)).min(max_inset);
+        let inset = (k * h).min(max_inset);
+        let depth = measure(w - inset);
+        if depth > h - inset + 0.01 {
+            // Wrapping made it taller. Measuring at the narrowest possible width bounds the work.
+            let depth = if inset < max_inset { measure(w - max_inset) } else { depth };
+            h = depth + (depth * k / (1.0 - k)).min(max_inset);
+        }
+    }
+    ctx.boxes.leave();
     h.is_finite().then_some(h)
 }
 
@@ -202,16 +217,16 @@ fn extent(items: &[Placed]) -> f32 {
 
 /// The boxes `ids` of the body sized as a share of the page or a margin (#6770), floating (one in
 /// line with text keeps its own size), each with its own size, placement and anchor block.
-fn shared_boxes<'d>(doc: &'d wordcraft_doc::Document, ids: Option<&BTreeSet<u32>>) -> Vec<(u32, f32, f32, &'d Float, usize)> {
+fn shared_boxes<'d>(doc: &'d wordcraft_doc::Document, ids: Option<&BTreeSet<u32>>) -> Vec<(u32, &'d InlineObject, usize)> {
     let mut out = Vec::new();
     for (bi, b) in doc.body.iter().enumerate() {
         let Block::Para(p) = &**b else { continue };
         for o in &p.objects {
-            let (InlineObject::Shape { story: Some(id), .. }, Some((w, h, float))) = (o, o.frame()) else { continue };
+            let InlineObject::Shape { story: Some(id), float, .. } = o else { continue };
             if ids.is_some_and(|ids| !ids.contains(id)) || float.wrap == Wrap::Inline || (float.rel_w.is_none() && float.rel_h.is_none()) {
                 continue;
             }
-            out.push((*id, w, h, float, bi));
+            out.push((*id, o, bi));
         }
     }
     out
@@ -223,13 +238,19 @@ fn shared_boxes<'d>(doc: &'d wordcraft_doc::Document, ids: Option<&BTreeSet<u32>
 /// page is the one the pass before drew the box on ([`chain_pages`]), at first an odd one: only
 /// inside and outside margins, and left and right ones with mirror margins, tell the two apart.
 fn chain_sizes(ctx: &Ctx, ids: &BTreeSet<u32>) -> std::collections::BTreeMap<u32, (f32, f32)> {
-    let mut sizes = ctx.doc.text_box_sizes(ids);
+    let text_size = |shape: &InlineObject, w, h| {
+        let rect = shape.shape_text_rect(Rect::new(0.0, 0.0, w, h));
+        (rect.w, rect.h)
+    };
+    let mut sizes = ctx.doc.map_text_box_sizes(ids, text_size);
     let sections = ctx.doc.sections();
-    for (id, w, h, float, bi) in shared_boxes(ctx.doc, Some(ids)) {
+    for (id, shape, bi) in shared_boxes(ctx.doc, Some(ids)) {
+        let Some((w, h, float)) = shape.frame() else { continue };
         let sect = sections.iter().find(|(end, _)| *end >= bi).map_or(&ctx.doc.last_section, |(_, s)| *s);
         let number = if ctx.chains.even.contains(&id) { 2 } else { 1 };
         let page = crate::page::PageFrame { sect, margin_area: None, origin: (0.0, 0.0), number, mirror: ctx.mirror };
-        sizes.insert(id, crate::floats::relative_size(&page, float, w, h));
+        let (w, h) = crate::floats::relative_size(&page, float, w, h);
+        sizes.insert(id, text_size(shape, w, h));
     }
     sizes
 }
