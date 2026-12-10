@@ -11,30 +11,97 @@ fn autoformat(s: &mut Session, text: &str) -> Option<String> {
         return None;
     }
     let c = text.chars().next()?;
-    if !s.prefs.autocorrect.enabled || !s.prefs.autocorrect.smart_quotes {
+    if !matches!(c, '"' | '\'') || !s.prefs.autocorrect.enabled || !s.prefs.autocorrect.smart_quotes {
         return None;
     }
     let f = &s.sel.focus;
     let para = s.doc.para_at(f)?;
     let before = para.text.get(..f.off)?;
-    smart_quote(before.chars().next_back(), c).map(String::from)
+    let rtl = s.doc.styles.resolve_para(&para.props).bidi;
+    smart_quote_typed(before, c, rtl).map(String::from)
 }
 
 /// The curly form of a straight quote `c` that follows `prev` (`None` at a paragraph's start):
 /// opening after a space, an opening bracket, a dash or the other opening quote, else closing.
 /// A quote typed in Replace with goes in by the same rule (#7307).
-pub(crate) fn smart_quote(prev: Option<char>, c: char) -> Option<&'static str> {
-    let opening = prev.is_none_or(|p| {
-        p.is_whitespace()
-            || "([{<\u{2014}\u{2013}\u{00AB}\u{2039}\u{201E}\u{201A}".contains(p)
-            || (c == '"' && p == '\u{2018}')
-            || (c == '\'' && p == '\u{201C}')
-    });
+///
+/// In a right-to-left paragraph the double pair mirrors, as CLDR's `ar` and `ur` locales give it
+/// (`quotationStart` ” and `quotationEnd` “), so the mark that shows on the right of the word
+/// opens and the one on the left closes. CLDR's `he` gives ” at both ends, as Scandinavian
+/// locales use one mark for both; the paragraph's direction alone cannot tell Hebrew from Arabic,
+/// so Hebrew gets the mirrored pair too. The single quote keeps ‘ and ’: the same mark is the
+/// apostrophe and the Hebrew geresh (`don’t`, `ג'ירפה`), which do not mirror.
+pub(crate) fn smart_quote(prev: Option<char>, c: char, rtl: bool) -> Option<char> {
+    let (open, close) = pair(c, rtl)?;
+    Some(if opening(prev, c) { open } else { close })
+}
+
+/// The opening and closing curly forms of the straight quote `c`, in a paragraph of direction
+/// `rtl`.
+fn pair(c: char, rtl: bool) -> Option<(char, char)> {
     match c {
-        '"' => Some(if opening { "\u{201C}" } else { "\u{201D}" }),
-        '\'' => Some(if opening { "\u{2018}" } else { "\u{2019}" }),
+        '"' if rtl => Some(('\u{201D}', '\u{201C}')),
+        '"' => Some(('\u{201C}', '\u{201D}')),
+        '\'' => Some(('\u{2018}', '\u{2019}')),
         _ => None,
     }
+}
+
+/// Does a quote `c` after `prev` (`None` at a paragraph's start) open?
+fn opening(prev: Option<char>, c: char) -> bool {
+    prev.is_none_or(|p| p.is_whitespace() || "([{<\u{2014}\u{2013}\u{00AB}\u{2039}\u{201E}\u{201A}".contains(p) || (c == '"' && p == '\u{2018}'))
+}
+
+/// [`smart_quote`] for text typed at the end of `before`, the paragraph's text in front of the
+/// caret.
+///
+/// A closing double quote takes the form of the opening quote it closes. The paragraph's
+/// direction is not known when a paragraph starts empty: the first letter decides it, and typing
+/// `"` then Arabic or Hebrew makes the paragraph right to left after that first quote. Matching
+/// the opening keeps such a pair a pair (`“…”`), where the paragraph's direction alone would give
+/// two opening marks; a pair opened once the direction is set mirrors (`”…“`).
+fn smart_quote_typed(before: &str, c: char, rtl: bool) -> Option<char> {
+    smart_quote_typed_after(before.chars().next_back(), before, c, rtl)
+}
+
+/// [`smart_quote_typed`] where `prev` overrides `before`'s last character: in Replace with, the
+/// character in front of the match is the replacement so far, which is not in the searched text.
+pub(crate) fn smart_quote_typed_after(prev: Option<char>, before: &str, c: char, rtl: bool) -> Option<char> {
+    let (open, close) = pair(c, rtl)?;
+    // A single quote nests inside a double one while that double quote is still open. The mark's
+    // shape alone does not say: in a right-to-left paragraph “ closes, and a quote typed before
+    // the direction was decided opens with it.
+    let opens =
+        if c == '\'' && prev.is_some_and(|p| p == '\u{201C}' || p == '\u{201D}') { prev == unmatched_double(before, rtl) } else { opening(prev, c) };
+    let curly = if opens { open } else { close };
+    if rtl
+        && c == '"'
+        && !opens
+        && let Some(open) = unmatched_double(before, rtl)
+    {
+        return Some(if open == '\u{201C}' { '\u{201D}' } else { '\u{201C}' });
+    }
+    Some(curly)
+}
+
+/// The opening double quote in `before` that no closing quote has matched yet, if any. Each
+/// double quote counts as an opening when [`opening`] says so and as a closing otherwise, as
+/// typing chose it.
+fn unmatched_double(before: &str, rtl: bool) -> Option<char> {
+    let (open, _) = pair('"', rtl)?;
+    let mut opens: Vec<char> = Vec::new();
+    let mut prev = None;
+    for ch in before.chars() {
+        if ch == '\u{201C}' || ch == '\u{201D}' {
+            if smart_quote(prev, '"', rtl) == Some(open) {
+                opens.push(ch);
+            } else {
+                opens.pop();
+            }
+        }
+        prev = Some(ch);
+    }
+    opens.last().copied()
 }
 
 /// File › Options › Advanced before typed text goes in: with "Typing replaces selected text"
