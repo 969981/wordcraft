@@ -25,12 +25,17 @@ pub struct Fragment {
     pub media: BTreeMap<String, Arc<Vec<u8>>>,
     #[serde(skip)]
     box_alloc: DeferredBoxAlloc,
+    /// The document it was copied from, as the program numbers its open documents (`None`
+    /// when unknown). A paste into that same document may keep a moved text box's link (see
+    /// [`Document::insert_fragment_linked`]).
+    #[serde(skip)]
+    pub source: Option<u64>,
 }
 
 impl Fragment {
     /// A fragment from its blocks and the stories and media they reference.
     pub fn new(blocks: Vec<Block>, parts: BTreeMap<u32, Part>, media: BTreeMap<String, Arc<Vec<u8>>>) -> Self {
-        Self { blocks, parts, media, box_alloc: DeferredBoxAlloc::default() }
+        Self { blocks, parts, media, box_alloc: DeferredBoxAlloc::default(), source: None }
     }
 
     /// Text box story IDs referenced by the fragment's objects in document order, falling
@@ -324,6 +329,44 @@ struct BoxBudget {
     /// fragment copied from this document without its parts). Off for another document's
     /// fragment, whose ids mean nothing here.
     local: bool,
+    /// Which links (Create Link) the pasted boxes may keep ([`KeptLinks`]). `None`: every
+    /// pasted box stands alone.
+    links: Option<KeptLinks>,
+}
+
+/// A cut or moved text box comes back still linked, as Word keeps the chain when the anchor is
+/// cut and pasted, or moved, in one document (#10051). Only for a fragment the caller knows
+/// comes from this document ([`Document::insert_fragment_linked`]): part ids mean nothing
+/// across documents. Only a box whose own story no box here shows any more (it was taken away,
+/// not copied) keeps its link, and only to a box still shown, still empty (as Create Link
+/// needs; text typed into it since would be hidden) and that no other box links to; each such
+/// box is claimed once, so a second paste of the same cut stands alone.
+struct KeptLinks {
+    /// The text boxes this document shows, before the paste.
+    shown: std::collections::BTreeSet<u32>,
+    /// Boxes something shown already links to, or an earlier box of this paste claimed.
+    taken: std::collections::BTreeSet<u32>,
+}
+
+impl KeptLinks {
+    fn new(doc: &Document) -> KeptLinks {
+        let shown = doc.shown_text_boxes();
+        let taken = shown.iter().filter_map(|id| doc.parts.get(id).and_then(|p| p.body.next)).collect();
+        KeptLinks { shown, taken }
+    }
+
+    /// The link pasted box `old`, linking to `next` in the fragment, keeps in `doc`.
+    fn keep(&mut self, doc: &Document, old: u32, next: Option<u32>) -> Option<u32> {
+        let n = next?;
+        if n == old || self.shown.contains(&old) || !self.shown.contains(&n) || self.taken.contains(&n) {
+            return None;
+        }
+        if !doc.plain_text(crate::StoryRef::Part(n)).trim().is_empty() {
+            return None;
+        }
+        self.taken.insert(n);
+        Some(n)
+    }
 }
 
 impl BoxBudget {
@@ -336,6 +379,7 @@ impl BoxBudget {
             skipped: 0,
             alloc: BoxAllocFailures::default(),
             local: true,
+            links: None,
         }
     }
 }
@@ -1784,8 +1828,10 @@ impl Document {
         budget.bytes = left;
         budget.stories -= 1;
         let src_blocks = src.blocks.clone();
-        // The copy keeps its text direction and alignment, not its link (a copy stands alone).
-        let body = crate::TextBody { next: None, ..src.body };
+        // The copy keeps its text direction and alignment, not its link (a copy stands alone),
+        // unless the box moved here ([`KeptLinks`]).
+        let next = budget.links.as_mut().and_then(|l| l.keep(self, old, src.body.next));
+        let body = crate::TextBody { next, ..src.body };
         budget.active.push(old);
         let mut blocks: Blocks = Vec::with_capacity(src_blocks.len());
         for b in src_blocks {
@@ -1978,12 +2024,29 @@ impl Document {
         blocks
     }
 
-    /// Insert a fragment at `pos`; returns the position after the pasted content.
+    /// Insert a fragment at `pos`; returns the position after the pasted content. Pasted text
+    /// boxes stand alone (see [`Document::insert_fragment_linked`]).
     pub fn insert_fragment(&mut self, pos: &Pos, frag: &Fragment) -> Result<Pos> {
-        self.insert_fragment_with(pos, frag, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+        self.insert_fragment_inner(pos, frag, false, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
     }
 
+    /// [`Document::insert_fragment`] for a fragment cut or copied from this document: a text box
+    /// that was cut or moved (no box here shows its story any more, whether or not it was
+    /// dropped yet) keeps its link (Create Link) to a box still here, as Word keeps the chain
+    /// (#10051). A copied box still stands alone.
+    pub fn insert_fragment_linked(&mut self, pos: &Pos, frag: &Fragment) -> Result<Pos> {
+        self.insert_fragment_inner(pos, frag, true, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    #[cfg(test)]
     fn insert_fragment_with<F>(&mut self, pos: &Pos, frag: &Fragment, add_part: &mut F) -> Result<Pos>
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
+        self.insert_fragment_inner(pos, frag, false, add_part)
+    }
+
+    fn insert_fragment_inner<F>(&mut self, pos: &Pos, frag: &Fragment, same_doc: bool, add_part: &mut F) -> Result<Pos>
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
@@ -2009,6 +2072,10 @@ impl Document {
         // Pasted text boxes get stories of their own (never shared with the copy's source).
         let mut budget = BoxBudget::new();
         budget.alloc.merge(frag.box_alloc.take());
+        // A fragment without its parts shows this document's own stories (`BoxBudget::local`).
+        if same_doc && parts.values().chain(self.parts.values()).any(|p| p.kind == PartKind::TextBox && p.body.next.is_some()) {
+            budget.links = Some(KeptLinks::new(self));
+        }
         self.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, add_part);
         if budget.skipped > 0 {
             // Once per paste, not once per box (review of #3874).
