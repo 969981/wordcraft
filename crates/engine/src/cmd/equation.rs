@@ -305,7 +305,7 @@ fn insert_nodes_as_equation(s: &mut Session, nodes: Arg, v: &Value) -> CmdResult
             return Err(CmdError::Failed("no equation editing session available".into()));
         };
         s.sel = Selection::caret(at.clone());
-        s.math = Some(MathEdit { at, pos: caret, session });
+        s.math = Some(MathEdit { at, pos: caret, session, bold: None });
     } else {
         s.sel = Selection::caret(end);
     }
@@ -344,7 +344,7 @@ pub(super) fn edit_at(s: &mut Session, pos: Option<MathPos>) -> CmdResult {
         return Err(CmdError::Failed("no equation editing session available".into()));
     };
     s.sel = Selection::caret(at.clone());
-    s.math = Some(MathEdit { pos: me::clamp(&nodes, &pos), at, session });
+    s.math = Some(MathEdit { pos: me::clamp(&nodes, &pos), at, session, bold: None });
     result(s)
 }
 
@@ -373,14 +373,14 @@ fn type_text(s: &mut Session, v: &Value) -> CmdResult {
         return result(s);
     }
     let latex = s.math_latex;
-    let style = TypeStyle { nor: s.math_normal_text };
+    let style = TypeStyle { nor: s.math_normal_text, bold: m.bold };
     let mut pos = m.pos.clone();
     let mut transformed = false;
     let (_, effect) = with_eq(s, &m.at, |math, _| {
         if math.linear {
             // Linear form is plain text: no build-up.
             let text: String = text.chars().take(crate::MAX_EQUATION_TYPE_CHARS).collect();
-            pos = me::insert_text(&mut math.nodes, &pos, &text, TypeStyle::default());
+            pos = me::insert_text(&mut math.nodes, &pos, &text, TypeStyle { bold: style.bold, ..TypeStyle::default() });
             set_literal(&mut math.nodes);
             return;
         }
@@ -473,7 +473,7 @@ fn insert_symbol(s: &mut Session, v: &Value) -> CmdResult {
         return insert_nodes_as_equation(s, parse_linear(&c), &json!({}));
     };
     let mut pos = m.pos.clone();
-    let style = TypeStyle { nor: s.math_normal_text };
+    let style = TypeStyle { nor: s.math_normal_text, bold: m.bold };
     let (_, effect) = with_eq(s, &m.at, |math, _| {
         pos = me::insert_text(&mut math.nodes, &pos, &c, style);
         if math.linear {
@@ -485,6 +485,57 @@ fn insert_symbol(s: &mut Session, v: &Value) -> CmdResult {
     }
     apply_effect(s, effect, false);
     result(s)
+}
+
+/// Bold in the equation being edited, with nothing selected in it: what is typed next at the
+/// caret is bold or not, as in Word. Without `value` it turns bold off when the bold waiting at
+/// the caret, or else the run before the caret, is bold.
+pub(super) fn bold_at_caret(s: &mut Session, v: &Value) -> CmdResult {
+    let m = current(s)?;
+    let on = match p::bool(v, "value") {
+        Some(b) => b,
+        None => !bold_shown(s, &m),
+    };
+    if let Some(m) = s.math.as_mut() {
+        m.bold = Some(on);
+    }
+    result(s)
+}
+
+/// Whether what is typed next at the math caret is bold: the bold waiting there, or else the
+/// run before the caret's. Bold's button shows it.
+pub(crate) fn bold_shown(s: &Session, m: &MathEdit) -> bool {
+    m.bold.unwrap_or_else(|| nodes_of(s, &m.at).is_some_and(|n| bold_before(&n, &m.pos)))
+}
+
+/// Whether the run holding the unit before `pos` is bold.
+fn bold_before(nodes: &Arg, pos: &MathPos) -> bool {
+    let Some(a) = me::arg_at(nodes, &pos.path) else { return false };
+    (0..a.len()).rev().find(|&i| me::node_start(a, i) < pos.off).is_some_and(|i| matches!(a.get(i), Some(MNode::Run(r)) if me::is_bold(r)))
+}
+
+/// Make every equation the selection holds bold or not, all its runs, as Word does when a
+/// selection with equations in it is made bold.
+pub(super) fn bold_selected_equations(s: &mut Session, on: bool) -> Result<(), CmdError> {
+    let (a, b) = s.sel.ordered();
+    if a == b {
+        return Ok(());
+    }
+    let mut at = Vec::new();
+    for path in s.doc.paths_between(&a, &b) {
+        let Some(para) = s.doc.para_at(&Pos { story: a.story, path: path.clone(), off: 0 }) else { continue };
+        let from = if path == a.path { a.off } else { 0 };
+        let to = if path == b.path { b.off } else { para.text.len() };
+        for (off, _) in para.text.match_indices(OBJ).filter(|(off, _)| (from..to).contains(off)) {
+            if matches!(para.object_at(off), Some(InlineObject::Equation { .. })) {
+                at.push(Pos { story: a.story, path: path.clone(), off });
+            }
+        }
+    }
+    for pos in at {
+        with_eq(s, &pos, |math, _| me::each_run_mut(&mut math.nodes, &mut |r| me::set_bold(r, on)))?;
+    }
+    Ok(())
 }
 
 fn nodes_of(s: &Session, at: &Pos) -> Option<Arg> {
@@ -514,6 +565,7 @@ fn move_caret(s: &mut Session, v: &Value) -> CmdResult {
     );
     let mut nodes = nodes_of(s, &m.at).ok_or_else(|| CmdError::Failed("no equation there".into()))?;
     let mut pos = m.pos.clone();
+    let mut built = false;
     if !s.math_normal_text && !shown_linear {
         let latex = s.math_latex;
         let before = nodes.clone();
@@ -539,6 +591,7 @@ fn move_caret(s: &mut Session, v: &Value) -> CmdResult {
             // the document for us. A build-up is a real edit: mark it dirty and refresh layout.
             s.touch();
             nodes = candidate;
+            built = true;
         }
     }
     let next = match dir {
@@ -553,7 +606,12 @@ fn move_caret(s: &mut Session, v: &Value) -> CmdResult {
     };
     match next {
         Some(p) => {
+            // Bold waiting at the caret lasts until the caret moves (a move with nowhere to go,
+            // Up on one line, keeps it).
             if let Some(m) = s.math.as_mut() {
+                if p != pos || built {
+                    m.bold = None;
+                }
                 m.pos = p;
             }
             result(s)
