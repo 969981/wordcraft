@@ -4,7 +4,7 @@ use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
 use craft::ui::dialog::{DialogId, DialogResult, HostedUnsavedChangesDialog, UnsavedChangesDialog};
 use craft::ui::shell::embed::CloseDecision;
 
-use super::{AutoSaveBlock, PromptSave, Value, WordApp, file_dialogs, i18n, json, keeps_everything, panes, printing};
+use super::{AutoSaveBlock, PromptSave, Session, Value, WordApp, file_dialogs, i18n, json, keeps_everything, panes, printing};
 
 /// The close operation in progress: the unsaved-changes guard, the command it holds back and the
 /// prompt it has open.
@@ -411,6 +411,15 @@ impl WordApp {
         message
     }
 
+    /// Runs `f` on open document `id`, whether it is shown or waits behind another.
+    fn on_document(&mut self, id: u64, f: impl FnOnce(&mut Session)) {
+        if id == self.session.document_id() {
+            f(&mut self.session);
+        } else {
+            let _ = self.session.with_document(id, f);
+        }
+    }
+
     /// Read how the saves that finished later ended (#1315). Called every frame.
     /// A save that didn't write the file leaves the document it was for unsaved again (only that
     /// document: one that has replaced it since is left alone). A close operation waiting on the
@@ -432,11 +441,33 @@ impl WordApp {
                 && let Some(undo) = save.undo_stamp.take()
             {
                 undo(&mut self.session);
+                // Text typed in Markdown Source since sets `dirty` without a new revision: it isn't saved.
+                self.session.dirty = save.dirty_before || source_pending(&self.session);
                 undone = true;
             }
             // A download the browser accepted is a finished save too: the page holds no file of it.
             if matches!(picked, Picked::Paths(_) | Picked::Saved { .. } | Picked::Downloaded(_)) {
                 log::info!("saved {} through the save picker", save.name);
+                // The text is in a file now: a later save of the same text that fails leaves it saved.
+                if save.marked_saved {
+                    // An earlier save of other text that fails later finds this text written.
+                    for other in self.saves_in_flight.iter_mut().filter(|s| s.document == save.document) {
+                        if other.rev == save.rev {
+                            other.dirty_before = false;
+                        } else {
+                            other.written_rev = Some(save.rev);
+                        }
+                    }
+                    // An earlier save of the same text that failed put `dirty` back: this one wrote it.
+                    // Only then: a change made since that leaves the revision alone (a password) isn't in it.
+                    if save.after_failed {
+                        self.on_document(save.document, |s| {
+                            if s.rev() == save.rev && !source_pending(s) {
+                                s.dirty = false;
+                            }
+                        });
+                    }
+                }
                 // The page now holds the document as that file (a hosted Save As or first Save, S-L159):
                 // the next Save goes back to it. A download names nothing the app could reopen.
                 if save.marked_saved
@@ -449,14 +480,39 @@ impl WordApp {
                         let _ = self.session.with_document(save.document, |s| s.path = Some(path));
                     }
                 }
-            } else if save.marked_saved && save.document == current {
-                // The undone stamp already put `dirty` back as it was before the save (a clean document stays clean).
-                if !undone {
-                    self.session.dirty = true;
-                }
             } else if save.marked_saved {
-                // Another document is shown: the one saved is unsaved again where it waits.
-                let _ = self.session.with_document(save.document, |s| s.dirty = true);
+                // Text edited since this save is a later save's to settle, when one of it wrote the
+                // file or is still unanswered: this failure leaves its `dirty` as it is (#8349 review).
+                let covered: Vec<u64> = self
+                    .saves_in_flight
+                    .iter()
+                    .filter(|s| s.marked_saved && s.document == save.document)
+                    .map(|s| s.rev)
+                    .chain(save.written_rev)
+                    .collect();
+                if save.document == current {
+                    // The undone stamp already put `dirty` back as it was before the save (a clean document stays clean).
+                    if !undone && !covered.contains(&self.session.rev()) {
+                        self.session.dirty = true;
+                    }
+                } else {
+                    // Another document is shown: the one saved is unsaved again where it waits, as it
+                    // was before the save when nothing changed since (a later save that wrote the same
+                    // text cleared `dirty_before`).
+                    let _ = self.session.with_document(save.document, |s| {
+                        if s.rev() == save.rev {
+                            s.dirty = save.dirty_before || source_pending(s);
+                        } else if !covered.contains(&s.rev()) {
+                            s.dirty = true;
+                        }
+                    });
+                }
+            }
+            // A failed save of this text marked it unsaved again: a later one that writes it saves it.
+            if save.marked_saved && !matches!(picked, Picked::Paths(_) | Picked::Saved { .. } | Picked::Downloaded(_)) {
+                for other in self.saves_in_flight.iter_mut().filter(|s| s.document == save.document && s.rev == save.rev) {
+                    other.after_failed = true;
+                }
             }
             if let Picked::Failed(error) = &picked {
                 let msg = i18n::fmt(tl!("Couldn't download {name}: {error}"), &[("name", &save.name), ("error", error)]);
@@ -649,7 +705,9 @@ impl WordApp {
     /// The name a browser Save or Export without a name uses. An export is named after the
     /// document (`report.pdf`, not `report.docx.pdf`). A host page that keeps the files
     /// gets Save back under the opened file's own name and format, as
-    /// the desktop app writes it, except an import-only Word 97–2003 file (#2445).
+    /// the desktop app writes it, except an import-only Word 97–2003 file (#2445) and a format
+    /// that doesn't keep everything (.md, .txt, .html): the browser can only export those, so Save
+    /// goes to a new .docx instead of overwriting the opened file with a lossy copy (#8349).
     pub(super) fn web_save_name(&self, id: &str) -> String {
         match id {
             "file.exportPdf" => return format!("{}.pdf", self.title_stem()),
@@ -660,6 +718,7 @@ impl WordApp {
             && self.browser_saves()
             && !self.legacy_word_path()
             && let Some(name) = self.session.path.as_ref().and_then(|p| p.file_name())
+            && keeps_everything(&name.to_string_lossy())
         {
             return name.to_string_lossy().to_string();
         }
@@ -887,6 +946,12 @@ impl WordApp {
         }
         r
     }
+}
+
+/// Text typed in Markdown Source and not applied yet: it sets `dirty` without a new revision,
+/// so no save has it.
+fn source_pending(s: &Session) -> bool {
+    s.md_source.as_ref().is_some_and(|src| src.is_pending())
 }
 
 /// The most characters a name taken from the text keeps ([`suggested_stem`]).
