@@ -33,6 +33,7 @@ jobs:
           ref: main
           fetch-depth: 0
           fetch-tags: true
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
       - name: Sync upstream main
         shell: bash
         run: |
@@ -59,6 +60,7 @@ jobs:
           ref: main
           fetch-depth: 0
           fetch-tags: true
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
       - name: Mirror official releases independently
         shell: bash
         run: |
